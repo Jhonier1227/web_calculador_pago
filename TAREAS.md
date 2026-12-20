@@ -282,6 +282,607 @@ Lista de tareas accionables, organizadas en 4 categorías secuenciales. Cada tar
 
 ---
 
+## 5. REFACTOR — Motor de cálculo y Hooks (Post-MVP, Identificados en Code Review 13-dic-2026)
+
+**Fuente:** Code Review exhaustivo de `src/lib/calculos/` + `src/hooks/use*.ts` — 19 issues (3🔴 Críticos, 5🟠 Altos, 7🟡 Medios, 4🟢 Bajos)
+
+### 5.1 FASE 1 — CRÍTICO (Corrección de Lógica de Cálculo — Bloquean corrección)
+
+- [ ] **5.1.1** **TASK-001** Unificar constantes de recargo — Eliminar hardcodeo en `motor.ts` y `clasificacion.ts`
+  - **Archivos:** `src/lib/calculos/motor.ts`, `src/lib/calculos/clasificacion.ts`, `src/lib/calculos/constantes.ts`
+  - **Problema:** Valores de recargo (0.35, 0.9, 1.25, 0.25, 0.75, 1.15, 1.65) hardcodeados en 2 lugares. Si cambia legislación, hay que tocar 3 archivos.
+  - **Solución:** En `constantes.ts`, exportar helper `calcularRecargo(esExtra, esNocturna, esDominicalFestivo): number` que use `RECARGO_PORCENTAJES`. En `motor.ts:clasificarPorcion` y `clasificacion.ts:clasificarHora` importar y usar el helper. Eliminar todos los literales numéricos de recargo.
+  - **Definition of Done:** `grep -r "0\.35\|0\.9\|1\.25\|0\.25\|0\.75\|1\.15\|1\.65" src/lib/calculos/` solo muestra en `constantes.ts`. Tests existentes pasan. Nuevo test: cambiar `RECARGO_PORCENTAJES.NOCTURNO = 0.40` → todos los recargos nocturnos reflejan 40%.
+  - **Tests:** `motor.test.ts`, `clasificacion.test.ts` + 1 test de regresión
+  - **Esfuerzo:** S (2-3h)
+
+- [ ] **5.1.2** **TASK-002** Eliminar duplicación `esHoraNocturna` — Usar versión de `utilidades.ts`
+  - **Archivos:** `src/lib/calculos/clasificacion.ts`, `src/lib/calculos/utilidades.ts`, `src/lib/calculos/index.ts`
+  - **Problema:** `esHoraNocturna` definida 2 veces: `utilidades.ts` usa `CONSTANTES_2026`, `clasificacion.ts` usa literales 19/6. Riesgo de desincronización.
+  - **Solución:** Eliminar `export function esHoraNocturna` de `clasificacion.ts:6-8`. En `clasificacion.ts` importar: `import { esHoraNocturna } from './utilidades'`. Verificar que `clasificacion.ts` no usa `CONSTANTES_2026` directamente. Actualizar `index.ts` barrel export si re-exportaba la de `clasificacion`.
+  - **Definition of Done:** `grep -n "esHoraNocturna" src/lib/calculos/*.ts` muestra 1 definición + imports. Tests `clasificacion.test.ts` y `motor.test.ts` pasan. Cambiar `HORA_FIN_DIURNA=20` en constantes → test nocturno refleja 20:00.
+  - **Tests:** `clasificacion.test.ts`, `motor.test.ts`
+  - **Esfuerzo:** S (1h)
+  - **Dependencias:** TASK-001 (mismo archivo `clasificacion.ts`)
+
+- [ ] **5.1.3** **TASK-003** Fix corte ordinario/extra a nivel de minuto — `motor.ts` líneas 216-238
+  - **Archivos:** `src/lib/calculos/motor.ts`, `src/lib/calculos/utilidades.ts` (posible cambio en `generarIntervalosTurno`)
+  - **Problema:** Corte ordinario/extra se hace por intervalo completo (máx 60 min), no por minuto. Turnos con minutos parciales (ej. 07:45-17:15) calculan mal el límite de 8h diarias.
+  - **Solución:** Modificar `generarIntervalosTurno` para que parta intervalos en el límite exacto (8h o 42h semanales). Recibir parámetro opcional `limiteOrdMinutos?: number`. Al generar cada intervalo, si `minActual < limiteOrdMinutos < finBloqueMin`, partir en dos intervalos con flag `esExtra: boolean`. Simplificar `motor.ts:216-238` a solo leer flag del intervalo.
+  - **Definition of Done:** Test CB-08 BUG #1 pasa: `07:45-17:15` con 60min almuerzo → 8h ord + 1.5h extra. Test: Acumulador 40h + turno 8h (08:00-16:00) → corte exacto en hora 42 (2h ord + 6h extra). Test: Turno cruza límite diario en medio de hora → 30min ord + 30min extra. Todos los tests existentes pasan.
+  - **Tests:** `motor.test.ts` (tests CB-01, CB-06, CB-08) + nuevos tests de minutos parciales en límite
+  - **Esfuerzo:** M (4-6h)
+  - **Dependencias:** TASK-001, TASK-002
+
+### 5.2 FASE 2 — ALTO (Validaciones, Arquitectura y Rendimiento)
+
+- [ ] **5.2.1** **TASK-004** Tipado seguro `horasPactadasDiarias` — Eliminar `number \| ''`
+  - **Archivos:** `src/hooks/useJornadaState.ts`, `src/hooks/useCalculoState.ts`, `src/hooks/useCalculo.ts`, `src/lib/calculos/motor.ts`
+  - **Problema:** Estado UI usa `number \| ''` (string vacío) para input controlado. Fuga de abstracción hacia motor que espera `number \| null`.
+  - **Solución:** En `useJornadaState.ts`: separar `horasPactadasDiariasInput: string` (UI) y `horasPactadasDiarias: number \| null` (motor) via `useMemo`. En `useCalculoState.ts`: recibir `number \| null` directamente. En `useCalculo.ts`: ajustar firma `calcular` para `horasPactadasDiarias?: number \| null`. En `motor.ts:27`: `getLimiteDiario` ya acepta `null` — OK.
+  - **Definition of Done:** No hay `number \| ''` en ningún hook ni motor. Input UI sigue funcionando (vacío = null para motor). Tests de integración `integracion.test.tsx` pasan.
+  - **Tests:** `integracion.test.tsx`, `FormularioJornada.test.tsx`
+  - **Esfuerzo:** S (2h)
+
+- [ ] **5.2.2** **TASK-005** DRY Validaciones — Helper `validarYRetornarSiError` en `motor.ts`
+  - **Archivos:** `src/lib/calculos/motor.ts`
+  - **Problema:** 4 bloques idénticos de validación + early return (líneas 80-155). Código repetitivo, propenso a errores, difícil de extender.
+  - **Solución:** Crear función interna `validarORetornarVacio(validador, advertencias, auxilio)`. Crear `crearResultadoVacio(auxilio)` para objeto literal único. Refactorizar 4 validaciones a usar helper. Mantener mismo comportamiento (short-circuit en error).
+  - **Definition of Done:** `motor.ts` líneas 80-155 reducidas de ~75 a ~20 líneas. Mismo comportamiento: primer error detiene cálculo. Tests existentes pasan sin cambios.
+  - **Tests:** `motor.test.ts` (tests de validación: FRANJA_INVALIDA, SIN_DIAS_JORNADA, AÑO_FESTIVOS_FUERA_RANGO, etc.)
+  - **Esfuerzo:** S (2h)
+  - **Dependencias:** TASK-003 (mismo archivo, hacer después del fix de corte)
+
+- [ ] **5.2.3** **TASK-006** Pre-cálculo de festivos eficiente en `periodo.ts`
+  - **Archivos:** `src/lib/calculos/periodo.ts`, `src/lib/calculos/festivos.ts`
+  - **Problema:** Loop día a día llamando `esFestivo()` que itera array completo de festivos del año. 31 días × N años = llamadas redundantes.
+  - **Solución:** En `periodo.ts:calcularPeriodo`, detectar años únicos en rango. Para cada año, llamar `obtenerFestivos(anio)` **una vez** (ya cacheado en `festivos.ts`). Convertir a `Set<string>` formato "DD/MM/YYYY" para lookup O(1). En loop diario, usar `festivosPorAño.get(anio)?.has(fechaDDMMYYYY)`.
+  - **Definition of Done:** `festivos.ts:obtenerFestivos` llamado 1 vez por año (verificar con spy en test). Período 31 días en 2 años = 2 llamadas a `obtenerFestivos` (no 62). Tests pasan.
+  - **Tests:** Añadir test de performance/mock en `periodo.validacion.test.ts`
+  - **Esfuerzo:** S (2h)
+
+- [ ] **5.2.4** **TASK-007** Split `generarIntervalosTurno` — Funciones puras pequeñas
+  - **Archivos:** `src/lib/calculos/utilidades.ts`, `src/lib/calculos/index.ts`, `src/lib/calculos/motor.ts`
+  - **Problema:** Función monolítica de 160 líneas: parsing + división horas + almuerzo + Dates. Difícil de testear, razonar, mantener.
+  - **Solución:** Crear nuevo archivo `src/lib/calculos/intervalos.ts` con exports: `expandirFranjas`, `restarAlmuerzo`, `partirEnIntervalosHorarios`, `crearIntervalosTrabajo`, y función fachada `generarIntervalosTurno` (compatibilidad). `motor.ts` importa de `./intervalos`. Tests unitarios directos para cada función pura.
+  - **Definition of Done:** `utilidades.ts` reduce ~160 líneas. Nuevo `intervalos.ts` con 4-5 funciones puras testeables individualmente. Tests nuevos en `intervalos.test.ts` (cobertura 100%). `motor.test.ts` pasa sin cambios.
+  - **Tests:** **Nuevo:** `intervalos.test.ts` (15-20 tests unitarios). Existentes: `motor.test.ts`, `utilidades.test.ts`
+  - **Esfuerzo:** M (6-8h)
+  - **Dependencias:** TASK-003 (coordinar — TASK-003 puede requerir cambios en `generarIntervalosTurno`)
+
+- [ ] **5.2.5** **TASK-008** Eliminar stubs `estaDentroDeJornada` y `esDiaLaboralHabitual`
+  - **Archivos:** `src/lib/calculos/clasificacion.ts`, `src/lib/calculos/index.ts`
+  - **Problema:** Funciones exportadas en barrel que siempre retornan `true`. No usadas por `motor.ts` (tiene lógica inline). Código muerto confuso.
+  - **Solución:** Verificar que no se usan en ningún lado (`grep -r "estaDentroDeJornada\|esDiaLaboralHabitual" src/`). Si no usadas: eliminar de `clasificacion.ts` y `index.ts`. Si se necesitan en futuro: implementar correctamente en `motor.ts` y exportar desde ahí.
+  - **Definition of Done:** Funciones eliminadas o implementadas. `index.ts` no las re-exporta. Build pasa, tests pasan.
+  - **Tests:** Ninguno nuevo (código muerto)
+  - **Esfuerzo:** S (30min)
+  - **Dependencias:** TASK-001, TASK-002 (mismo archivo)
+
+### 5.3 FASE 3 — MEDIO (Casos Borde, Consistencia y Mantenibilidad)
+
+- [ ] **5.3.1** **TASK-009** Warning `HORAS_EXTRA_DIARIA_EXCEDIDA` — Comparar con `Math.ceil`
+  - **Archivos:** `src/lib/calculos/motor.ts:281-287`
+  - **Problema:** `horasExtra` es decimal (ej. 2.5h). Límite legal es 2h exactas. Comparación `>` funciona pero mensaje muestra decimal confuso.
+  - **Solución:** `const horasExtraEnteras = Math.ceil(horasExtra)`. `if (horasExtraEnteras > LEGAL_LIMITS.MAX_HORAS_EXTRA_DIARIAS)`. Mensaje: `` `${horasExtraEnteras} horas extra` ``.
+  - **Definition of Done:** Test: 2.1h extra → warning "3 horas extra". Test: 2.0h extra → sin warning. Test: 1.9h extra → sin warning.
+  - **Tests:** `motor.test.ts` (test existente `HORAS_EXTRA_DIARIA_EXCEDIDA`)
+  - **Esfuerzo:** S (30min)
+  - **Dependencias:** TASK-003
+
+- [ ] **5.3.2** **TASK-010** Acumulador semanal en `periodo.ts` — Incluir descanso del bloque
+  - **Archivos:** `src/lib/calculos/periodo.ts`, `src/lib/calculos/tipos.ts`
+  - **Problema:** Línea 247: `calcularDuracionEnMinutos(horario.inicio, horario.fin, 0)` — pasa 0 hardcodeado. Bloques pueden tener descanso configurado.
+  - **Solución:** Añadir `minutosDescanso?: number` a `BloqueHorario` en `tipos.ts:126-133`. En `periodo.ts:247` usar `bloque.minutosDescanso ?? 0`. Actualizar `FormularioPeriodo.tsx` para input de descanso por bloque. Validar que descanso < duración bruta del bloque.
+  - **Definition of Done:** `BloqueHorario` tiene `minutosDescanso`. Acumulador semanal descuenta descanso correctamente. Test: Bloque 08:00-17:00 con 60min descanso → 8h en acumulador (no 9h).
+  - **Tests:** `periodo.validacion.test.ts`, `FormularioPeriodo.test.tsx`
+  - **Esfuerzo:** M (3-4h)
+  - **Dependencias:** TASK-006
+
+- [ ] **5.3.3** **TASK-011** Almuerzo configurable — No hardcodeado a las 12:00
+  - **Archivos:** `src/lib/calculos/intervalos.ts` (nuevo), `src/lib/calculos/tipos.ts`, `src/components/Calculadora/FormularioJornada.tsx`, `src/components/Calculadora/FormularioPeriodo.tsx`
+  - **Problema:** `utilidades.ts:104` hardcodea `horaInicioAlmuerzo = 12`. No todas las jornadas almuerzan a las 12:00.
+  - **Solución:** Añadir `horaInicioAlmuerzo?: number` a `JornadaPactada` y `BloqueHorario` (default 12). Pasar a `generarIntervalosTurno` / funciones de `intervalos.ts`. UI: input opcional "Hora inicio almuerzo" en formularios de jornada/período. Validar: hora inicio almuerzo dentro de jornada.
+  - **Definition of Done:** Turno nocturno 22:00-06:00 con almuerzo 02:00 → saltea 02:00-03:00 correctamente. Default sigue siendo 12:00 (backward compatible). Tests cubren caso default y caso custom.
+  - **Tests:** `intervalos.test.ts`, `motor.test.ts` (nuevos tests)
+  - **Esfuerzo:** M (4-5h)
+  - **Dependencias:** TASK-007 (nuevo `intervalos.ts`)
+
+- [ ] **5.3.4** **TASK-012** Separar `LIMITES_LEGALES` vs `LIMITES_UI_VALIDACION` en `constantes.ts`
+  - **Archivos:** `src/lib/calculos/constantes.ts`, `src/lib/calculos/utilidades.ts`, `src/lib/calculos/motor.ts`, `src/lib/calculos/periodo.ts`
+  - **Problema:** `LEGAL_LIMITS` mezcla límites legales (2h extra/día, 12h extra/sem) con límites de UI arbitrarios (4 franjas/día, 31 días/período).
+  - **Solución:** Crear `LIMITES_LEGALES` (MAX_HORAS_EXTRA_DIARIAS, MAX_HORAS_EXTRA_SEMANALES, MAX_HORAS_TURNO, JORNADA_DIARIA_MAX: 8, JORNADA_SEMANAL_MAX: 42, DIVISOR_MENSUAL: 210) y `LIMITES_UI` (MAX_FRANJAS_POR_DIA, MAX_DIAS_PERIODO, FESTIVOS_AÑO_MIN, FESTIVOS_AÑO_MAX). Actualizar imports en todos los archivos.
+  - **Definition of Done:** `LEGAL_LIMITS` eliminado. Imports actualizados: `LIMITES_LEGALES` para lógica cálculo, `LIMITES_UI` para validaciones UI. `JORNADA_DIARIA_MAX: 8` disponible para `getLimiteDiario`. Tests pasan.
+  - **Tests:** Todos los tests existentes
+  - **Esfuerzo:** S (2h)
+  - **Dependencias:** TASK-001, TASK-003
+
+- [ ] **5.3.5** **TASK-013** Warning `LIMITE_SEMANAL_NO_VALIDADO` — Solo cuando aplica
+  - **Archivos:** `src/lib/calculos/periodo.ts:132-137`
+  - **Problema:** Warning se muestra siempre en modo período, pero en modo turno individual test verifica que NO aparezca. Inconsistencia UX.
+  - **Solución:** Solo añadir warning si `diasCalculados >= 5` (semana laboral completa) O si `acumuladorLV` en algún momento supera 30h (riesgo real de exceder 42h). En modo turno individual (`motor.ts`), NO añadir (ya verificado en test).
+  - **Definition of Done:** Test: Período 3 días → sin warning LIMITE_SEMANAL_NO_VALIDADO. Test: Período 6 días (L-S) → con warning. Test: Turno individual → sin warning (existente).
+  - **Tests:** `periodo.validacion.test.ts`, `motor.test.ts`
+  - **Esfuerzo:** S (1h)
+  - **Dependencias:** TASK-006
+
+- [ ] **5.3.6** **TASK-014** Split `useJornadaState` — Hooks compuestos especializados
+  - **Archivos:** `src/hooks/useJornadaState.ts`, `src/hooks/useSalarioState.ts` (nuevo), `src/hooks/useJornadaPactadaState.ts` (nuevo), `src/hooks/useTurnoState.ts` (nuevo), `src/hooks/useTipoJornadaState.ts` (nuevo), `src/App.tsx`
+  - **Problema:** Hook gigante de 224 líneas, 37 valores retornados. Violación SRP. Difícil de testear, mantener, reutilizar.
+  - **Solución:** Crear hooks atómicos: `useSalarioState` (salario + auxilio + validación + localStorage), `useJornadaPactadaState` (dias + horariosPorDia + localStorage), `useTurnoState` (fecha + franjas + validación), `useTipoJornadaState` (tipoJornada + diasDescanso), `useDescansoState` (minutosDescanso). `useJornadaState` se convierte en **compositor** que usa los anteriores y memoiza `jornada` y `turno`. `App.tsx` actualiza imports. Tests unitarios por hook atómico.
+  - **Definition of Done:** `useJornadaState.ts` < 50 líneas (solo composición). 5 hooks nuevos en `src/hooks/` cada uno < 80 líneas. Tests unitarios para cada hook atómico. `App.tsx` y `useCalculoState.ts` funcionan sin cambios en API pública.
+  - **Tests:** **Nuevos:** `useSalarioState.test.ts`, `useJornadaPactadaState.test.ts`, `useTurnoState.test.ts`, `useTipoJornadaState.test.ts`. Existentes: `integracion.test.tsx`
+  - **Esfuerzo:** L (8-12h)
+  - **Dependencias:** TASK-004, TASK-012
+
+- [ ] **5.3.7** **TASK-015** Separar `CodigosAdvertencia` — Motor vs Período
+  - **Archivos:** `src/lib/calculos/tipos.ts`, `src/lib/calculos/motor.ts`, `src/lib/calculos/periodo.ts`
+  - **Problema:** Union type de 24 códigos fuerza manejo exhaustivo. Códigos de período (`BLOQUES_SOLAPADOS`, `RANGO_EXCEDE_31_DIAS`) no aplican a motor.
+  - **Solución:** Crear `CodigosAdvertenciaMotor` y `CodigosAdvertenciaPeriodo` separados. `Advertencia` usa `codigo: string` (no union) + `const` objects para type-safe access. Opción simple: `type CodigosAdvertencia = CodigosAdvertenciaMotor | CodigosAdvertenciaPeriodo` y documentar.
+  - **Definition of Done:** `tipos.ts` tiene tipos separados. `motor.ts` y `periodo.ts` importan su tipo correspondiente. No errores TS en switches exhaustivos.
+  - **Tests:** Compilación TypeScript (`npm run build`)
+  - **Esfuerzo:** S (1-2h)
+  - **Dependencias:** TASK-005, TASK-006
+
+### 5.4 FASE 4 — BAJO (Code Quality, Documentación, DX)
+
+- [ ] **5.4.1** **TASK-016** Constante `JORNADA_DIARIA_MAX: 8` en `LIMITES_LEGALES`
+  - **Archivos:** `src/lib/calculos/constantes.ts`, `src/lib/calculos/motor.ts:19`
+  - **Problema:** `motor.ts:19` define `const LIMITE_LEGAL_DIARIO = 8` local. No centralizado.
+  - **Solución:** Añadir `JORNADA_DIARIA_MAX: 8` a `LIMITES_LEGALES` (TASK-012). En `motor.ts` importar y usar `LIMITES_LEGALES.JORNADA_DIARIA_MAX`. Eliminar constante local.
+  - **Definition of Done:** `grep "LIMITE_LEGAL_DIARIO" src/lib/calculos/motor.ts` → 0 resultados. Tests pasan.
+  - **Tests:** `motor.test.ts`
+  - **Esfuerzo:** S (30min)
+  - **Dependencias:** TASK-012
+
+- [ ] **5.4.2** **TASK-017** Configurar Prettier + Husky + lint-staged
+  - **Archivos:** `package.json`, `.prettierrc` (nuevo), `.husky/pre-commit` (nuevo), `lint-staged.config.js` (nuevo)
+  - **Problema:** No hay formateo automático ni pre-commit hooks. Tailwind v4 no reemplaza Prettier.
+  - **Solución:** `npm i -D prettier prettier-plugin-tailwindcss husky lint-staged`. `.prettierrc` con config estándar + plugin tailwind. `lint-staged.config.js`: `*.{ts,tsx,json,md}` → `prettier --write`. `husky install` + `pre-commit` hook ejecuta `lint-staged`. `package.json`: `"prepare": "husky install"`.
+  - **Definition of Done:** `npx prettier --check .` pasa. Commit ejecuta lint + prettier automáticamente. CI ejecuta `prettier --check`.
+  - **Tests:** Manual: `git commit` ejecuta hooks
+  - **Esfuerzo:** S (1-2h)
+
+- [ ] **5.4.3** **TASK-018** Documentar `MEJORAS_CORRECIONES.md` en `CHANGELOG.md`
+  - **Archivos:** `CHANGELOG.md`, `MEJORAS_CORRECIONES.md`
+  - **Problema:** Historial fragmentado en 2 archivos. `CHANGELOG.md` debería ser source of truth.
+  - **Solución:** Mover entradas relevantes de `MEJORAS_CORRECIONES.md` a `CHANGELOG.md` formato Keep a Changelog. Mantener `MEJORAS_CORRECIONES.md` como log interno técnico si se desea. Establecer convención: cada PR actualiza `CHANGELOG.md`.
+  - **Definition of Done:** `CHANGELOG.md` tiene historial completo cronológico. Formato: `## [vX.Y.Z] - YYYY-MM-DD` con Added/Changed/Fixed/Removed. `MEJORAS_CORRECIONES.md` referenciado o archivado.
+  - **Tests:** Ninguno
+  - **Esfuerzo:** S (1h)
+
+- [ ] **5.4.4** **TASK-019** Verificar `strict: true` en `tsconfig.app.json`
+  - **Archivos:** `tsconfig.app.json`, `tsconfig.json`, `tsconfig.node.json`
+  - **Problema:** Project references pueden heredar `strict`. Verificar que esté activado en app.
+  - **Solución:** Revisar `tsconfig.app.json` → `"strict": true`. Si no, añadir y correr `npm run build` (tsc -b). Fixear errores que aparezcan.
+  - **Definition of Done:** `tsconfig.app.json` tiene `"strict": true`. `npm run build` pasa sin errores. No `any` implícitos en código nuevo.
+  - **Tests:** `npm run build`
+  - **Esfuerzo:** S (30min-1h)
+
+---
+
+## 📅 Cronograma Sugerido
+
+| Semana | Foco | Tareas |
+|--------|------|--------|
+| **Semana 1** | Críticos | TASK-001, TASK-002, TASK-003 |
+| **Semana 2** | Altos | TASK-004, TASK-005, TASK-006, TASK-007, TASK-008 |
+| **Semana 3** | Medios | TASK-009, TASK-010, TASK-011, TASK-012, TASK-013, TASK-015 |
+| **Semana 4** | Refactor Hooks | TASK-014 (puede ser 2 semanas) |
+| **Semana 5** | Calidad | TASK-016, TASK-017, TASK-018, TASK-019 |
+
+---
+
+## ✅ Checklist de Validación Global (Pre-Release)
+
+Antes de mergear a main tras completar todas las tareas:
+
+- [ ] `npm run lint` — 0 errores, 0 warnings
+- [ ] `npm run build` — Compila sin errores TypeScript
+- [ ] `npm test` — Todos los tests unitarios pasan (cobertura ≥50% en `lib/calculos/`)
+- [ ] `npm run test:coverage` — Reporte generado, sin regresiones
+- [ ] `npm run test:e2e` — Tests E2E pasan (Playwright)
+- [ ] Casos críticos manuales verificados:
+  - [ ] Turno 07:45-17:15 con 60min almuerzo → corte exacto 8h ord
+  - [ ] Acumulador 40h + 8h turno → 2h ord + 6h extra
+  - [ ] Cruce medianoche sáb→dom → clasificación por día real
+  - [ ] Festivo Emiliani (lunes trasladado) → recargo dominical
+  - [ ] Jornada rotativa día descanso → sin recargo dominical
+  - [ ] Salario < mínimo → warning + cálculo con valor ingresado
+  - [ ] Auxilio transporte → solo suma a total
+- [ ] `CHANGELOG.md` actualizado con versión nueva
+- [ ] Commits firmados/conventional commits
+
+---
+
+## 6. RENDIMIENTO — Optimizaciones Frontend (Identificadas en Code Review 13-dic-2026)
+
+**Fuente:** Análisis de rendimiento exhaustivo — 10 mejoras (2🔴 Alto, 4🟡 Medio, 4🟢 Bajo)
+
+### 6.1 FASE 1 — ALTO (Impacto directo en UX y estabilidad)
+
+- [ ] **6.1.1** **PERF-001** Split `useJornadaState` en hooks atómicos — Elimina renders en cascada
+  - **Archivos:** `src/hooks/useJornadaState.ts`, `src/hooks/useSalarioState.ts` (nuevo), `src/hooks/useJornadaPactadaState.ts` (nuevo), `src/hooks/useTurnoState.ts` (nuevo), `src/hooks/useTipoJornadaState.ts` (nuevo), `src/hooks/useDescansoState.ts` (nuevo), `src/App.tsx`
+  - **Problema:** `App.tsx` destructuring 37 valores de `useJornadaState()` → cualquier cambio (input salario, toggle día, franja turno) re-renderiza `App` + **todos sus hijos** (`FormularioJornada`, `FormularioTurno`, `DesgloseHoras`, `ResumenTotales`, `TotalPagar`, `Advertencias`, `SeccionEducativa`).
+  - **Solución:** Crear hooks especializados por dominio:
+    - `useSalarioState` — salario + auxilio + validación + localStorage
+    - `useJornadaPactadaState` — dias + horariosPorDia + localStorage
+    - `useTurnoState` — fecha + franjas + validación
+    - `useTipoJornadaState` — tipoJornada + diasDescanso
+    - `useDescansoState` — minutosDescanso
+    - `useJornadaState` → **compositor** que usa los anteriores y memoiza `jornada`/`turno`
+  - **Definition of Done:** `useJornadaState.ts` < 50 líneas. 5 hooks nuevos < 80 líneas cada uno. `App.tsx` se suscribe solo a lo que necesita. React DevTools Profiler: `App` render count = 1 por interacción atómica.
+  - **Tests:** **Nuevos:** `useSalarioState.test.ts`, `useJornadaPactadaState.test.ts`, `useTurnoState.test.ts`, `useTipoJornadaState.test.ts`, `useDescansoState.test.ts`. Existentes: `integracion.test.tsx`.
+  - **Esfuerzo:** L (8-12h)
+  - **Dependencias:** TASK-004 (tipado `horasPactadasDiarias`), TASK-012 (constantes)
+
+- [ ] **6.1.2** **PERF-002** Fix timer cleanup en `FormularioTurno.handleCalcular` — Memory leak real
+  - **Archivos:** `src/components/Calculadora/FormularioTurno.tsx:101-114`
+  - **Problema:** `handleCalcular` usa `setTimeout(500ms)` sin cleanup si componente desmonta durante la espera. Usuario cambia tab → `setCalculando(false)` en componente desmontado → **warning React + memory leak**.
+  - **Solución:** AbortController pattern o flag de montaje:
+    ```tsx
+    const handleCalcular = useCallback(async () => {
+      if (!puedeCalcular) return;
+      const mounted = { current: true };
+      setCalculando(true);
+      setResultadoMostrado(false);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (!mounted.current) return;
+      onCalcular();
+      setCalculando(false);
+      setResultadoMostrado(true);
+      return () => { mounted.current = false; };
+    }, [puedeCalcular, onCalcular]);
+    ```
+    **Mejor:** Mover "simular carga" al hook `useCalculo` (capa negocio) y no en UI.
+  - **Definition of Done:** 0 warnings "Can't perform state update on unmounted component" en consola tras navegar durante cálculo. Chrome Memory: 0 detached DOM nodes tras 20 cálculos + navegación.
+  - **Tests:** Test E2E: calcular → navegar a otra tab antes de 500ms → sin warnings.
+  - **Esfuerzo:** S (1h)
+
+### 6.2 FASE 2 — MEDIO (Previene re-renders y mejora mantenibilidad)
+
+- [ ] **6.2.1** **PERF-003** Derivar `cantidadDescansos` en `FormularioTurno` — Elimina useEffect sync
+  - **Archivos:** `src/components/Calculadora/FormularioTurno.tsx:60-67`
+  - **Problema:** `useEffect` sincroniza prop `diasDescanso` → state local `cantidadDescansos`. Posible loop si prop cambia rápido.
+  - **Solución:** Derivar directamente (no state):
+    ```tsx
+    const cantidadDescansos = diasDescanso.length || 1; // Derivado, no useState
+    // Eliminar useEffect líneas 63-67 y setCantidadDescansos
+    ```
+  - **Definition of Done:** `useEffect` líneas 63-67 eliminado. `cantidadDescansos` actualizado instantáneo al cambiar `diasDescanso`. Sin renders intermedios.
+  - **Tests:** `FormularioTurno.test.tsx` (cambiar tipo jornada → descanso actualizado sin delay)
+  - **Esfuerzo:** S (30min)
+
+- [ ] **6.2.2** **PERF-004** `React.memo` en componentes de resultados puros
+  - **Archivos:** `src/components/Calculadora/DesgloseHoras.tsx`, `src/components/Calculadora/ResumenTotales.tsx`, `src/components/Calculadora/TotalPagar.tsx`, `src/components/Calculadora/Advertencias.tsx`, `src/components/Calculadora/NotaLimitaciones.tsx`
+  - **Problema:** Componentes puros (solo props) re-renderizan cuando `App` cambia por tema/animación/inputs.
+  - **Solución:** Envolver en `React.memo`:
+    ```tsx
+    // DesgloseHoras.tsx
+    export const DesgloseHoras = React.memo(function DesgloseHoras({ horas }: DesgloseHorasProps) {
+      // ...
+    });
+    // Igual para ResumenTotales, TotalPagar, Advertencias, NotaLimitaciones
+    ```
+  - **Definition of Done:** React DevTools Profiler: componentes de resultados **no re-renderizan** al escribir en input salario o toggle día jornada. Solo renderizan tras `handleCalcular`.
+  - **Tests:** Existentes pasan. Test visual: escribir en salario → solo `FormularioJornada`/`FormularioTurno` re-renderizan.
+  - **Esfuerzo:** S (1h)
+
+- [ ] **6.2.3** **PERF-005** `Badge` — Mover `badgeColors` a module level + `React.memo`
+  - **Archivos:** `src/components/ui/Badge.tsx`
+  - **Problema:** Objeto `badgeColors` recreado cada render (línea 3-13). Componente sin memo.
+  - **Solución:**
+    ```tsx
+    // Module level — una sola vez
+    const badgeColors: Record<string, string> = { ... };
+    
+    export const Badge = React.memo(function Badge({ tipo, children }: BadgeProps) {
+      const colors = badgeColors[tipo] ?? 'bg-slate-800 text-slate-300';
+      return <span className={`inline-block rounded-md px-2 py-0.5 text-xs font-medium ${colors}`}>{children ?? tipo.replace(/_/g, ' ')}</span>;
+    });
+    ```
+  - **Definition of Done:** `badgeColors` fuera del componente. `Badge` envuelto en `React.memo`. Profiler: 0 re-renders de Badge si props iguales.
+  - **Tests:** `Badge.test.tsx` (si existe) o visual: múltiples badges mismo tipo → una instancia.
+  - **Esfuerzo:** S (10min)
+
+- [ ] **6.2.4** **PERF-006** Eliminar `key={seccionActiva}` en `App.tsx` — Mantiene estado interno
+  - **Archivos:** `src/App.tsx:163-171`, `src/index.css` (animaciones)
+  - **Problema:** `key={seccionActiva}` **desmonta y remounta** componente entero al cambiar tab. Pierde scroll, inputs, animaciones en curso.
+  - **Solución:** CSS-only transition sin key change:
+    ```tsx
+    // App.tsx — mantener mismo key, usar transform
+    <div className={`
+      transition-transform duration-300 ease-out
+      ${animando && direccionSlide === 'derecha' ? 'translate-x-full' : ''}
+      ${animando && direccionSlide === 'izquierda' ? '-translate-x-full' : ''}
+      ${!animando ? 'translate-x-0' : ''}
+    `}>
+      {/* Contenido */}
+    </div>
+    ```
+    Actualizar `index.css` para animaciones de entrada/salida con `transform` + `opacity`.
+  - **Definition of Done:** Cambiar tab turno→período → `FormularioTurno` **no remounta** (estado preservado: franjas, fecha, minutosDescanso). Animación slide fluida.
+  - **Tests:** E2E: llenar turno → cambiar a período → volver a turno → datos preservados.
+  - **Esfuerzo:** S (1h)
+
+### 6.3 FASE 3 — BAJO (Optimizaciones de bundle y assets)
+
+- [ ] **6.3.1** **PERF-007** Lazy load secciones no críticas (`FormularioPeriodo`, `ResultadoPeriodo`, `SeccionEducativa`)
+  - **Archivos:** `src/App.tsx`, `src/components/Calculadora/FormularioPeriodo.tsx`, `src/components/Calculadora/ResultadoPeriodo.tsx`, `src/components/SeccionEducativa.tsx`
+  - **Problema:** Todo en bundle inicial (60KB). Sección período y educativa no son landing principal.
+  - **Solución:**
+    ```tsx
+    // App.tsx
+    const FormularioPeriodo = lazy(() => import('./components/Calculadora/FormularioPeriodo'));
+    const ResultadoPeriodo = lazy(() => import('./components/Calculadora/ResultadoPeriodo'));
+    const SeccionEducativa = lazy(() => import('./components/SeccionEducativa'));
+    
+    // En render:
+    <Suspense fallback={<PeriodoSkeleton />}>
+      {seccionActiva === 'periodo' && <FormularioPeriodo onCalcular={handleCalcularPeriodo} />}
+      {seccionActiva === 'periodo' && periodoResultado && <ResultadoPeriodo resultado={periodoResultado} />}
+    </Suspense>
+    <Suspense fallback={<EducativaSkeleton />}>
+      <SeccionEducativa />
+    </Suspense>
+    ```
+  - **Definition of Done:** `npm run build` → chunk separado `periodo-[hash].js` + `educativa-[hash].js`. Bundle inicial ≤ 55KB gzip. Carga diferida verificada en Network tab.
+  - **Tests:** E2E: navegar a tab período → chunk cargado → formulario funcional.
+  - **Esfuerzo:** M (3h)
+
+- [ ] **6.3.2** **PERF-008** Dynamic import `festivos-colombia` — Carga bajo demanda
+  - **Archivos:** `src/lib/calculos/festivos.ts`
+  - **Problema:** `import fc from 'festivos-colombia'` (~8KB) siempre en bundle inicial. Solo se usa al calcular con festivos.
+  - **Solución:**
+    ```ts
+    // festivos.ts
+    let festivosModule: typeof import('festivos-colombia') | null = null;
+    
+    async function obtenerFestivos(anio: number): Promise<FestivoInfo[]> {
+      if (!festivosModule) {
+        festivosModule = await import('festivos-colombia');
+      }
+      return festivosModule.getHolidaysByYear(anio);
+    }
+    // Actualizar `esFestivo` y `nombreFestivo` a async o usar cache sincrónico tras primera carga
+    ```
+  - **Definition of Done:** Bundle inicial -8KB. `festivos-colombia` chunk cargado solo al primer cálculo con festivos. Tests pasan (async/await en tests).
+  - **Tests:** `festivos.test.ts` (async), `motor.test.ts` (await en cálculos con festivos).
+  - **Esfuerzo:** M (2h)
+
+- [ ] **6.3.3** **PERF-009** WebP/AVIF para PWA icons — Formatos modernos
+  - **Archivos:** `tools/generate-pwa-icons.mjs`, `vite.config.ts` (manifest), `public/icons/`
+  - **Problema:** Icons solo PNG. Navegadores modernos soportan WebP/AVIF (menor tamaño).
+  - **Solución:**
+    ```js
+    // tools/generate-pwa-icons.mjs
+    await sharp(input).webp({ quality: 80 }).toFile('icon-192x192.webp');
+    await sharp(input).avif({ quality: 70 }).toFile('icon-192x192.avif');
+    // Repetir para 512x512 y maskable
+    ```
+    En `vite.config.ts` manifest, añadir entries WebP/AVIF con `purpose: "any"`.
+  - **Definition of Done:** `public/icons/` tiene `.webp` y `.avif` para cada icono. Manifest referencia formatos modernos. Lighthouse PWA score ≥ 95.
+  - **Tests:** Manual: DevTools Application → Manifest → icons muestran WebP/AVIF.
+  - **Esfuerzo:** S (1h)
+
+- [ ] **6.3.4** **PERF-010** Bundle analysis y Lighthouse CI en pipeline
+  - **Archivos:** `package.json`, `.github/workflows/` (nuevo), `vite.config.ts`
+  - **Problema:** Sin validación automática de bundle size ni performance regression.
+  - **Solución:**
+    1. `package.json`: `"bundle:analyze": "vite build && npx vite-bundle-analyzer dist"`
+    2. GitHub Action workflow: `lighthouse.yml` corre Lighthouse CI en PR
+    3. Thresholds: JS < 70KB gzip, CSS < 10KB gzip, Performance ≥ 95, Accessibility ≥ 95
+  - **Definition of Done:** PR falla si bundle excede thresholds. Lighthouse CI reporte en PR checks.
+  - **Tests:** CI pipeline verificado.
+  - **Esfuerzo:** S (2h)
+
+---
+
+## 📅 Cronograma Sugerido — Rendimiento
+
+| Semana | Foco | Tareas |
+|--------|------|--------|
+| **Semana 1** | Críticos Rendimiento | PERF-001 (paralelo con TASK-014), PERF-002 |
+| **Semana 2** | Medios Rendimiento | PERF-003, PERF-004, PERF-005, PERF-006 |
+| **Semana 3** | Bundle/Assets | PERF-007, PERF-008, PERF-009 |
+| **Semana 4** | CI/Calidad | PERF-010, TASK-017, TASK-019 |
+
+---
+
+## ✅ Checklist de Validación Rendimiento (Post-Cambios)
+
+- [ ] `npm run build` — Bundle JS inicial ≤ 55KB gzip (con lazy chunks)
+- [ ] React DevTools Profiler — `App` render count = 1 por interacción atómica
+- [ ] Chrome Memory tab — 0 detached DOM nodes tras 20 cálculos + navegación tabs
+- [ ] Lighthouse Performance ≥ 95 (mobile), Accessibility ≥ 95
+- [ ] 0 warnings React en consola ("Can't perform state update on unmounted component")
+- [ ] Cambiar tab turno→período→turno → estado preservado (franjas, fecha, descanso)
+- [ ] Chunks lazy: `periodo-[hash].js`, `educativa-[hash].js` cargados bajo demanda
+- [ ] `festivos-colombia` chunk cargado solo al primer cálculo con festivos
+
+---
+
+## 7. SEGURIDAD — Auditoría y Hardening (Identificada en Security Audit 13-dic-2026)
+
+**Fuente:** `npm audit` + revisión manual código/config — 23 hallazgos (1🔴 Crítico, 12🟠 Alto, 17🟡 Medio, 1🟢 Bajo)  
+**Contexto:** App 100% client-side, sin backend, sin BD, sin auth, sin API keys en código. Vulnerabilidades **solo en devDependencies** (build/test/lint).
+
+### 7.1 FASE 1 — INMEDIATA (Ejecutar hoy — 15 min)
+
+- [ ] **7.1.1** **SEC-001** `npm audit fix --force` — Actualiza tooling vulnerable
+  - **Archivos:** `package.json`, `package-lock.json`
+  - **Problema:** 31 vulnerabilidades (1 Crítica `cross-spawn`, 12 Altas, 17 Medias, 1 Baja) — todas en `devDependencies`.
+  - **Solución:** `npm audit fix --force` actualiza `vite`, `vitest`, `typescript-eslint`, `sharp`, `happy-dom`/`jsdom`, `vite-plugin-pwa`, etc.
+  - **Definition of Done:** `npm audit --audit-level=high` → 0 vulnerabilidades High/Critical en **prod deps** (las 42 de `dependencies`). `npm run build` y `npm test` pasan.
+  - **Tests:** `npm run build`, `npm test`, `npm run test:e2e`
+  - **Esfuerzo:** S (15 min)
+
+- [ ] **7.1.2** **SEC-002** Cambiar `vitest.config.ts` → `environment: 'jsdom'` (reemplaza `happy-dom`)
+  - **Archivos:** `vitest.config.ts:6`
+  - **Problema:** `happy-dom@20.11.1` tiene 3 CVEs High (code execution, SSRF, cookie forgery). Solo usado en tests.
+  - **Solución:** `environment: 'jsdom'` (ya en deps, más maduro, menos CVEs recientes).
+  - **Definition of Done:** `npm test` pasa con `jsdom`. `happy-dom` removido de `devDependencies`.
+  - **Tests:** `npm test` (137 tests)
+  - **Esfuerzo:** S (10 min)
+
+### 7.2 FASE 2 — CORTO PLAZO (Esta semana — 4-6h)
+
+- [ ] **7.2.1** **SEC-003** Endurecer CSP en `vercel.json` — Remover `'unsafe-inline'` de `script-src`
+  - **Archivos:** `vercel.json:11`
+  - **Problema:** `script-src 'self' 'unsafe-inline' https://www.googletagmanager.com` — `'unsafe-inline'` debilita CSP contra XSS. React 19 + Vite 8 **no usan inline scripts en producción**.
+  - **Solución:**
+    ```json
+    "Content-Security-Policy": "default-src 'self'; script-src 'self' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://www.google-analytics.com https://region1.google-analytics.com"
+    ```
+    (`style-src 'unsafe-inline'` **sí necesario** para Tailwind JIT)
+  - **Definition of Done:** `npm run preview` → Network tab → CSP header sin `'unsafe-inline'` en script-src. Lighthouse Security ≥ 90.
+  - **Tests:** Manual + Lighthouse
+  - **Esfuerzo:** S (30 min)
+
+- [ ] **7.2.2** **SEC-004** Añadir CSP meta tag en `index.html` — Defensa en profundidad
+  - **Archivos:** `index.html`
+  - **Problema:** CSP solo en `vercel.json` (server headers). Si se sirve desde otro host sin configurar headers, **no hay CSP**.
+  - **Solución:** Añadir en `<head>`:
+    ```html
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://www.googletagmanager.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://www.google-analytics.com https://region1.google-analytics.com">
+    <meta http-equiv="Cross-Origin-Opener-Policy" content="same-origin">
+    <meta http-equiv="Cross-Origin-Embedder-Policy" content="require-corp">
+    ```
+  - **Definition of Done:** `npm run build` → `dist/index.html` contiene meta tags. Verificar en `npm run preview`.
+  - **Tests:** Manual
+  - **Esfuerzo:** S (20 min)
+
+- [ ] **7.2.3** **SEC-005** Fix clipboard fallback en `TotalPagar.tsx` — Soporte HTTP/localhost
+  - **Archivos:** `src/components/Calculadora/TotalPagar.tsx:22-28`
+  - **Problema:** `navigator.clipboard.writeText` requiere HTTPS (secure context). Falla en `npm run preview` (HTTP) y localhost file://.
+  - **Solución:** Fallback con `document.execCommand('copy')` para contextos no seguros:
+    ```tsx
+    const handleCopiarTotal = async () => {
+      const text = `$${totalReferencial.toLocaleString('es-CO')}`;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const textarea = document.createElement('textarea');
+          textarea.value = text;
+          textarea.style.position = 'fixed';
+          textarea.style.opacity = '0';
+          document.body.appendChild(textarea);
+          textarea.select();
+          document.execCommand('copy');
+          document.body.removeChild(textarea);
+        }
+      } catch (e) {
+        console.warn('Clipboard copy failed:', e);
+      }
+    };
+    // Igual para handleCopiarRecargos
+    ```
+  - **Definition of Done:** Copy funciona en HTTPS (Vercel) Y HTTP (`npm run preview`) Y localhost.
+  - **Tests:** Manual en ambos entornos
+  - **Esfuerzo:** S (30 min)
+
+- [ ] **7.2.4** **SEC-006** Validar formato `VITE_GA_ID` en `analytics.ts` — Supply chain protection
+  - **Archivos:** `src/lib/analytics.ts:8-10`
+  - **Problema:** Si atacante controla env var (Vercel/GitHub Actions), inyecta Measurement ID malicioso.
+  - **Solución:**
+    ```ts
+    const MEASUREMENT_ID = import.meta.env.VITE_GA_ID;
+    if (MEASUREMENT_ID && !/^G-[A-Z0-9]+$/.test(MEASUREMENT_ID)) {
+      console.warn('Invalid GA4 Measurement ID format, analytics disabled');
+      // No inicializar analytics
+    }
+    ```
+  - **Definition of Done:** Build pasa. Test unitario: `analytics.test.ts` con ID inválido → no inicializa.
+  - **Tests:** `analytics.test.ts` (nuevo test)
+  - **Esfuerzo:** S (20 min)
+
+- [ ] **7.2.5** **SEC-007** Actualizar `vite-plugin-pwa@>=1.1.0` — Fix `glob`/`workbox-build` vulns
+  - **Archivos:** `package.json`, `vite.config.ts` (revisar breaking changes)
+  - **Problema:** `vite-plugin-pwa@1.3.0` depende de `workbox-build` → `glob@<=14.0.5` (Moderate: AbortSignal bypass, absolute ignore bypass).
+  - **Solución:** `npm i -D vite-plugin-pwa@latest` (v1.1.0+ es major, revisar changelog y ajustar config `vite.config.ts`).
+  - **Definition of Done:** `npm audit --audit-level=moderate` → 0 vulns en `vite-plugin-pwa` tree. PWA funcional (manifest, SW, offline).
+  - **Tests:** `npm run build`, `npm run preview` → PWA installable, offline works
+  - **Esfuerzo:** M (2h)
+
+### 7.3 FASE 3 — MEDIANO PLAZO (Próximo sprint — 3-4h)
+
+- [ ] **7.3.1** **SEC-008** Añadir `npm audit --audit-level=high` en CI pipeline — Previene regresiones
+  - **Archivos:** `.github/workflows/ci.yml` (nuevo) o existente
+  - **Problema:** Sin gate automático para vulnerabilidades nuevas en PRs.
+  - **Solución:** GitHub Action workflow:
+    ```yaml
+    # .github/workflows/security.yml
+    name: Security Audit
+    on: [push, pull_request]
+    jobs:
+      audit:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - uses: actions/setup-node@v4
+            with: { node-version: '20', cache: 'npm' }
+          - run: npm ci
+          - run: npm audit --audit-level=high --if-present
+    ```
+  - **Definition of Done:** PR falla si introduce vuln High/Critical. Workflow visible en GitHub Actions.
+  - **Tests:** PR de prueba con vuln simulada
+  - **Esfuerzo:** S (30 min)
+
+- [ ] **7.3.2** **SEC-009** Lighthouse CI en PR — Performance + Security regression
+  - **Archivos:** `.github/workflows/lighthouse.yml` (nuevo), `package.json`
+  - **Problema:** Sin validación automática de bundle size, performance, accessibility, security headers.
+  - **Solución:**
+    1. `package.json`: `"lighthouse:ci": "lighthouse-ci"`
+    2. Workflow Lighthouse CI en PR con thresholds:
+       - Performance ≥ 95, Accessibility ≥ 95, Best Practices ≥ 90, SEO ≥ 90, PWA ≥ 90
+       - JS bundle < 70KB gzip, CSS < 10KB gzip
+  - **Definition of Done:** PR check muestra Lighthouse scores. Fallo si thresholds no cumplidos.
+  - **Tests:** PR de prueba
+  - **Esfuerzo:** M (2h)
+
+- [ ] **7.3.3** **SEC-010** Revisar y documentar decisión: `happy-dom` vs `jsdom` en `vitest.config.ts`
+  - **Archivos:** `vitest.config.ts`, `README.md` (sección testing)
+  - **Problema:** Cambio de environment necesita justificación documentada para futuro mantenimiento.
+  - **Solución:** Añadir comentario en `vitest.config.ts` y actualizar `README.md`:
+    ```ts
+    // vitest.config.ts:6
+    // environment: 'jsdom' — Preferido sobre 'happy-dom' por:
+    // - Menor superficie de ataque (0 CVEs High recientes vs 3 en happy-dom)
+    // - API más estable y compatibilidad estándar DOM
+    // - Ya en dependencias (@testing-library/jest-dom usa jsdom)
+    environment: 'jsdom',
+    ```
+  - **Definition of Done:** Comentario en config + README actualizado.
+  - **Tests:** N/A
+  - **Esfuerzo:** S (15 min)
+
+---
+
+## 📅 Cronograma Sugerido — Seguridad
+
+| Semana | Foco | Tareas |
+|--------|------|--------|
+| **Hoy** | Inmediato | SEC-001 (`npm audit fix --force`), SEC-002 (`jsdom`) |
+| **Esta semana** | Corto plazo | SEC-003 a SEC-007 (CSP, clipboard, GA4 validation, vite-plugin-pwa) |
+| **Próximo sprint** | Mediano | SEC-008 a SEC-010 (CI gates, Lighthouse CI, docs) |
+
+---
+
+## ✅ Checklist de Validación Seguridad (Post-Cambios)
+
+- [ ] `npm audit --audit-level=high` → 0 High/Critical en **prod deps** (42 dependencies)
+- [ ] `npm audit --audit-level=moderate` → 0 Moderate en **prod deps** (opcional)
+- [ ] `npm run build` → Compila sin errores
+- [ ] `npm test` → Tests pasan con `jsdom`
+- [ ] `npm run preview` → CSP headers verificados (sin `'unsafe-inline'` en script-src)
+- [ ] Clipboard copy funciona en HTTPS (Vercel) Y HTTP (preview local)
+- [ ] Lighthouse Security ≥ 90, Performance ≥ 95, Accessibility ≥ 95
+- [ ] GitHub Actions: Security audit + Lighthouse CI en PR checks
+- [ ] `CHANGELOG.md` actualizado con versión nueva (security fixes)
+
+---
+
 ## ✅ RESUMEN DE LO REALIZADO
 
 **Fase 1 — LÓGICA (100% completada)**
